@@ -1,0 +1,250 @@
+namespace drinkingflask
+
+// The two flasks and what one holds. The drinks are the item's `minecraft:container`, each with all
+// its components, so they go wherever the flask goes and are written nowhere else.
+
+/// The mod id.
+pub const NS: str = "drinkingflask"
+/// The plain flask.
+pub const FLASK: str = "drinkingflask:drinking_flask"
+/// The flask whose tooltip shows the drinks.
+pub const PHANTOM: str = "drinkingflask:phantom_drinking_flask"
+/// Upstream's room.
+pub const CAPACITY: u32 = 16u32
+/// Upstream drinks in 2 seconds.
+pub const DRINK_TICKS: u32 = 40u32
+
+priv const SIZE_KEY: str = "drinkingflask:size"
+priv const HIDE_LIST: str = "{\"minecraft:tooltip_display\":{hidden_components:[\"minecraft:container\"]}}"
+priv const DATA_MAX: u64 = 65536u64
+
+/// The hash Marrow knows an id by.
+pub fn hash(id: str) -> u64 {
+    marrow.channel_hash(id)
+}
+
+/// `true` for the two flasks.
+pub fn is_flask(item: u64) -> bool {
+    item == hash(FLASK) || item == hash(PHANTOM)
+}
+
+/// The components of a stack.
+pub fn meta_of(s: marrow.StackHandle) -> u32 {
+    (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// A stack of `count` of `item` with components `meta`.
+pub fn stack_of(item: u64, meta: u32, count: i64) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(item), amount: count, aux_val: meta.to_u64() }
+}
+
+/// The vanilla drinks whose whole effect this mod can give. Others stay out of the flask, so that
+/// nothing they do is lost. `.None` for those, else the item left behind, `0` for none.
+pub fn remainder_of(item: u64) -> Option<u64> {
+    if item == hash("minecraft:potion") || item == hash("minecraft:honey_bottle") {
+        return .Some(hash("minecraft:glass_bottle"))
+    }
+    if item == hash("minecraft:milk_bucket") {
+        return .Some(hash("minecraft:bucket"))
+    }
+    if item == hash("minecraft:ominous_bottle") {
+        return .Some(0u64)
+    }
+    for stew in ["minecraft:mushroom_stew", "minecraft:rabbit_stew", "minecraft:beetroot_soup", "minecraft:suspicious_stew"] {
+        if item == hash(stew) {
+            return .Some(hash("minecraft:bowl"))
+        }
+    }
+    .None
+}
+
+/// Upstream's `double_size` tag: potions and milk take two places.
+pub fn size_of(item: u64) -> u32 {
+    if item == hash("minecraft:potion") || item == hash("minecraft:milk_bucket") { 2u32 } else { 1u32 }
+}
+
+/// The places taken by `drinks`.
+pub fn filled(drinks: Vec<marrow.ContainerSlot>) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..drinks.len() {
+        total += size_of(drinks[i].item_hash)
+    }
+    total
+}
+
+/// The drinks in the flask with components `meta`. `.None` when they cannot all be read; such a
+/// flask is left exactly as it is.
+pub fn read_drinks(meta: u32) -> Option<Vec<marrow.ContainerSlot>> needs { marrow.WorldRead } {
+    let out: Vec<marrow.ContainerSlot> = Vec.new<marrow.ContainerSlot>()
+    if meta == 0u32 {
+        return .Some(move out)
+    }
+    // A handle the host does not know would read as an empty flask and be written over.
+    let probe: [u8; 4] = [0u8; 4]
+    if meta == marrow.META_ID_INVALID || marrow.WorldRead.component_export(meta, mut probe) <= 0i64 {
+        return .None
+    }
+    let found: [marrow.ContainerSlot; 64] = [marrow.container_slot_empty(); 64]
+    let n: u32 = marrow.WorldRead.item_container_slots(meta, 0u32, mut found)
+    if n > CAPACITY {
+        return .None
+    }
+    if marrow.WorldRead.item_container_info(meta) is .Some(info) {
+        if (info.flags & marrow.CONTAINER_INFO_TRUNCATED) != 0u32 || info.non_empty_count != n {
+            return .None
+        }
+    }
+    for i in 0u64..n.to_u64() {
+        if found[i].meta_id == marrow.META_ID_INVALID || found[i].count != 1u32 {
+            return .None
+        }
+        out.push(found[i])
+    }
+    .Some(move out)
+}
+
+/// A value equal for stacks with equal components.
+pub fn fingerprint(meta: u32) -> u64 needs { marrow.WorldRead } {
+    if meta == 0u32 {
+        return 0u64
+    }
+    let none: [u8; 0] = []
+    let n: i64 = marrow.WorldRead.component_export(meta, mut none)
+    if n <= 0i64 || n > 1048576i64 {
+        return meta.to_u64()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let _m: i64 = marrow.WorldRead.component_export(meta, mut buf.view_of_mut())
+    std.hash.xxh64(buf.view_of(), 0u64)
+}
+
+/// The custom data on `meta`, `.None` when it is there and cannot be read in full.
+priv fn custom_doc(meta: u32) -> Option<nbt.NbtDoc> needs { marrow.WorldRead } {
+    if meta == 0u32 {
+        return .Some(nbt.NbtDoc.new())
+    }
+    let key: u64 = component.component_key_hash(component.KEY_CUSTOM_DATA)
+    let none: [u8; 0] = []
+    let n: i64 = marrow.WorldRead.component_read(meta, key, mut none)
+    if n == -1i64 || n == 0i64 {
+        return .Some(nbt.NbtDoc.new())
+    }
+    if n < 0i64 || n.to_u64() > DATA_MAX {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.WorldRead.component_read(meta, key, mut buf.view_of_mut()) != n {
+        return .None
+    }
+    let doc: nbt.NbtDoc = nbt.decode_nbt(buf.view_of(), 64u32, 8192u32) catch { _ => return .None }
+    .Some(move doc)
+}
+
+/// `meta` with the number the item bar shows, other custom data kept.
+priv fn with_size(meta: u32, size: u32) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(doc) = custom_doc(meta) else { return .None }
+    let root: u32 = doc.root
+    let _a: u32 = nbt.NbtDoc.put_int(mut doc, root, SIZE_KEY, size.to_i32())
+    let raw: Vec<u8> = nbt.encode_nbt(doc)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, component.KEY_CUSTOM_DATA, raw.view_of())
+    let out: u32 = marrow.WorldWrite.component_merge(meta, component.encode_patch(patch).view_of())
+    if out == 0u32 || out == marrow.META_ID_INVALID { .None } else { .Some(out) }
+}
+
+/// The flask components `base` holding exactly `drinks`. `.None` when the game would not keep
+/// every drink unchanged; then nothing may be taken from anywhere.
+pub fn write_drinks(base: u32, drinks: Vec<marrow.ContainerSlot>) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let start: u32 = base
+    if start == 0u32 {
+        // Vanilla would list the drinks in the tooltip; upstream shows only how full the flask is.
+        let hidden: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, HIDE_LIST)
+        if hidden != marrow.META_ID_INVALID {
+            start = hidden
+        }
+    }
+    let .Some(sized) = with_size(start, filled(drinks)) else { return .None }
+    let list: Vec<marrow.ContainerSlot> = Vec.new<marrow.ContainerSlot>()
+    for i in 0u64..drinks.len() {
+        let d: marrow.ContainerSlot = drinks[i]
+        d.slot = i.to_u32().to_u16()
+        list.push(d)
+    }
+    let meta: u32 = marrow.WorldWrite.component_set_container(sized, list.view_of())
+    if meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    let .Some(back) = read_drinks(meta) else { return .None }
+    if back.len() != drinks.len() {
+        return .None
+    }
+    for i in 0u64..back.len() {
+        if back[i].item_hash != drinks[i].item_hash || fingerprint(back[i].meta_id) != fingerprint(drinks[i].meta_id) {
+            return .None
+        }
+    }
+    .Some(meta)
+}
+
+/// The flask with one of `drink` poured in. `.None` when it does not go in.
+pub fn pour(flask_meta: u32, drink: marrow.StackHandle) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.stack_handle_is_empty(drink) || remainder_of(drink.key.bits).is_none() {
+        return .None
+    }
+    let .Some(drinks) = read_drinks(flask_meta) else { return .None }
+    if filled(drinks) + size_of(drink.key.bits) > CAPACITY {
+        return .None
+    }
+    let added: marrow.ContainerSlot = marrow.container_slot_empty()
+    added.count = 1u32
+    added.item_hash = drink.key.bits
+    added.meta_id = meta_of(drink)
+    drinks.push(added)
+    write_drinks(flask_meta, drinks)
+}
+
+priv fn item_def() -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+/// Registers the two flasks. Their use has no `consumable` component, so vanilla never uses up
+/// the flask itself; the mod starts the drinking and acts when it finishes.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    for name in ["drinking_flask", "phantom_drinking_flask"] {
+        pack.add_item(NS, name, item_def())
+        let ex: content.ItemExtras = content.item_extras_empty()
+        ex.flags |= content.MITX_FLAG_EXPLICIT_START_USE
+        ex.use_anim = content.USE_ANIM_DRINK
+        ex.continuous_use_ticks = DRINK_TICKS
+        let _e: bool = pack.set_item_extras(NS, name, ex)
+        let _t: bool = pack.add_item_tab_placement(NS, name, "minecraft", "tools_and_utilities", "minecraft:bundle")
+        let _b: bool = pack.set_item_bar(
+            NS, name, SIZE_KEY, "drinkingflask:capacity", CAPACITY, content.BAR_VIS_NON_EMPTY,
+            content.BAR_COLOR_FIXED_RGB, 0x6666FFu32, content.BAR_FLAG_ROUND_WIDTH,
+        )
+    }
+}

@@ -1,0 +1,235 @@
+namespace drinkingflask
+
+// Pouring, drinking and the tooltip.
+
+priv const OFFHAND_SLOT: u16 = 40u16
+priv const HAND_MAIN: u8 = 0u8
+priv const HAND_OFF: u8 = 1u8
+
+priv fn mode_of(player: u32) -> u8 needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(player) else { return marrow.GAME_MODE_UNKNOWN }
+    if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { marrow.GAME_MODE_SPECTATOR } else { v.game_mode }
+}
+
+priv fn slot_of(player: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == HAND_OFF {
+        OFFHAND_SLOT
+    } else {
+        std.num.min(marrow.WorldRead.player_selected_slot(player.to_u64()), 8u32).to_u16()
+    }
+}
+
+/// Moves exactly one `(item, meta)` into or out of one slot.
+priv fn one(player: u32, slot: u16, item: u64, meta: u32, delta: i64) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.player_inventory_transfer(player, slot, item, meta, delta, 0u16, false).moved == delta
+}
+
+/// Puts one item back or away: into `slot`, or else wherever the player has room or at their feet.
+priv fn hand_back(player: u32, slot: u16, item: u64, meta: u32) needs { marrow.WorldWrite } {
+    if !one(player, slot, item, meta, 1i64) {
+        let _g: bool = marrow.WorldWrite.player_give(player, item, meta, 1u32)
+    }
+}
+
+/// Gives the flask in `slot` the components `next`. `false` leaves it as it was.
+priv fn rewrite(player: u32, slot: u16, flask: marrow.StackHandle, next: u32) -> bool needs { marrow.WorldWrite } {
+    if !one(player, slot, flask.key.bits, meta_of(flask), -1i64) {
+        return false
+    }
+    if one(player, slot, flask.key.bits, next, 1i64) {
+        return true
+    }
+    hand_back(player, slot, flask.key.bits, meta_of(flask))
+    false
+}
+
+priv fn fill_sound(player: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    let pitch: f32 = 0.6f32 + (marrow.Core.tick() % 20u64).to_u32().to_f32() * 0.01f32
+    marrow.WorldWrite.play_sound(
+        hash("minecraft:item.bottle.fill"), 0u64, dim, marrow.WorldRead.player_pos(player), 1.0f32, pitch,
+        marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_PLAYERS, false) ?? 0u16,
+    )
+}
+
+/// Right click in the air: pour from the other hand, else drink.
+priv fn use_flask(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let mode: u8 = mode_of(ev.player_id)
+    if mode == marrow.GAME_MODE_SPECTATOR {
+        return
+    }
+    let slot: u16 = slot_of(ev.player_id, ev.hand)
+    let other: u16 = slot_of(ev.player_id, if ev.hand == HAND_OFF { HAND_MAIN } else { HAND_OFF })
+    let flask: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if flask.key.bits != ev.item_hash || flask.amount != 1i64 {
+        return
+    }
+    let drink: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, other)
+    let .Some(next) = pour(meta_of(flask), drink) else {
+        if read_drinks(meta_of(flask)) is .Some(drinks) {
+            if drinks.len() > 0u64 {
+                let _s: bool = marrow.WorldWrite.player_start_using_item(ev.player_id, ev.hand)
+            }
+        }
+        return
+    }
+    marrow.Core.cancel_event()
+    if mode == marrow.GAME_MODE_CREATIVE {
+        if rewrite(ev.player_id, slot, flask, next) {
+            fill_sound(ev.player_id)
+        }
+        return
+    }
+    // All within this call: the drink leaves its slot first, and comes back if the flask refuses.
+    if !one(ev.player_id, other, drink.key.bits, meta_of(drink), -1i64) {
+        return
+    }
+    if !rewrite(ev.player_id, slot, flask, next) {
+        hand_back(ev.player_id, other, drink.key.bits, meta_of(drink))
+        return
+    }
+    let empty: u64 = remainder_of(drink.key.bits) ?? 0u64
+    if empty != 0u64 {
+        hand_back(ev.player_id, other, empty, 0u32)
+    }
+    fill_sound(ev.player_id)
+}
+
+/// A drink and a flask clicked onto each other in a container, as with a bundle.
+priv fn stack_click() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ctx) = marrow.WorldWrite.item_stack_click_context() else { return }
+    if ctx.action != marrow.CLICK_ACTION_PRIMARY || !is_flask(ctx.self_item_hash) || ctx.self_count != 1u32
+        || ctx.other_count == 0u32
+    {
+        return
+    }
+    let mode: u8 = mode_of(ctx.player_id)
+    if mode == marrow.GAME_MODE_SPECTATOR {
+        return
+    }
+    let drink: marrow.StackHandle = stack_of(ctx.other_item_hash, ctx.other_meta_id, ctx.other_count.to_i64())
+    let .Some(next) = pour(ctx.self_meta_id, drink) else { return }
+    let empty: u64 = remainder_of(ctx.other_item_hash) ?? 0u64
+    let creative: bool = mode == marrow.GAME_MODE_CREATIVE
+    // What the other stack becomes, and the empty bottle that does not fit there.
+    let (item, meta, count): (u64, u32, u32) = if creative {
+        (ctx.other_item_hash, ctx.other_meta_id, ctx.other_count)
+    } else if ctx.other_count > 1u32 {
+        (ctx.other_item_hash, ctx.other_meta_id, ctx.other_count - 1u32)
+    } else if empty != 0u64 {
+        (empty, 0u32, 1u32)
+    } else {
+        (0u64, 0u32, 0u32)
+    }
+    if !marrow.WorldWrite.item_stack_click_set_result(ctx.self_item_hash, next, 1u32, item, meta, count) {
+        return
+    }
+    if !creative && ctx.other_count > 1u32 && empty != 0u64 {
+        let _g: bool = marrow.WorldWrite.player_give(ctx.player_id, empty, 0u32, 1u32)
+    }
+    fill_sound(ctx.player_id)
+}
+
+/// The drink is finished: one stored drink at random leaves the flask and takes effect.
+priv fn finish(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let mode: u8 = mode_of(ev.player_id)
+    if mode == marrow.GAME_MODE_SPECTATOR {
+        return
+    }
+    let slot: u16 = slot_of(ev.player_id, ev.hand)
+    let flask: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if flask.key.bits != ev.item_hash || flask.amount != 1i64 {
+        return
+    }
+    let .Some(drinks) = read_drinks(meta_of(flask)) else { return }
+    if drinks.len() == 0u64 {
+        return
+    }
+    let seed: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut seed, 0u64, marrow.Core.tick())
+    wire.put_u64_le(mut seed, 8u64, ev.player_id.to_u64())
+    let roll: u64 = std.hash.xxh64(seed, 0u64)
+    let drink: marrow.ContainerSlot = drinks.swap_remove(roll % drinks.len()) catch { std.NotFound { .. } => return }
+    let .Some(next) = write_drinks(meta_of(flask), drinks) else { return }
+    // The drink is gone from the flask before it takes effect, so it can never be drunk twice.
+    if !rewrite(ev.player_id, slot, flask, next) {
+        return
+    }
+    swallow(ev.player_id, drink, roll)
+    let _u: bool = marrow.WorldWrite.player_award_stat(ev.player_id, marrow.STAT_ITEM_USED, flask.key.bits, 1i32)
+}
+
+/// Vanilla's gulps: every fourth tick once the first fifth of the drink is over.
+priv fn gulp(ev: marrow.EventContext) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // On a use tick the event holds the ticks that remain.
+    let left: u32 = ev.block_state_id
+    if left > 31u32 || left % 4u32 != 0u32 {
+        return
+    }
+    marrow.WorldWrite.play_sound(
+        hash("minecraft:entity.generic.drink"), 0u64, marrow.WorldRead.player_dim(ev.player_id),
+        marrow.WorldRead.player_pos(ev.player_id), 0.5f32, 0.9f32 + (left % 12u32).to_f32() * 0.0125f32,
+        marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_PLAYERS, false) ?? 0u16,
+    )
+}
+
+/// Routes the clicks on and with a flask, and the end of a drink.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) != 0u32 {
+        stack_click()
+        return
+    }
+    if ev.player_id == 0u32 || !is_flask(ev.item_hash) {
+        return
+    }
+    if (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) != 0u32 {
+        finish(ev)
+    } else if (ev.flags & marrow.EV_FLAG_ITEM_USE_TICK) != 0u32 {
+        gulp(ev)
+    } else if marrow.event_is_plain_item_use(ev) && ev.face > 5u8 {
+        // A click on a block that the block did not take arrives again as a use in the air.
+        use_flask(ev)
+    }
+}
+
+priv fn translate(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u32 = marrow.Assets.localize(hash(key), mut buf)
+    if n == 0u32 || n.to_u64() > 128u64 {
+        return fallback.clone()
+    }
+    std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+}
+
+/// How full the flask is, and on the phantom flask the drinks themselves.
+pub fn on_item_tooltip() needs { marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || !is_flask(ctx.item_hash) {
+        return
+    }
+    let .Some(drinks) = read_drinks(ctx.meta_id) else { return }
+    let text: str = translate("item.drinkingflask.drinking_flask.fullness", "%s/%s")
+    let parts: Vec<str> = text.split("%s")
+    let size: u32 = filled(drinks)
+    let line: str = if parts.len() == 3u64 {
+        "${parts[0u64]}$size${parts[1u64]}$CAPACITY${parts[2u64]}"
+    } else {
+        "$size/$CAPACITY"
+    }
+    let _a: bool = marrow.Ui.tooltip_add_line(line, 0xAAAA_AAFFu32, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+    if ctx.item_hash != hash(PHANTOM) || drinks.len() == 0u64 {
+        return
+    }
+    // Upstream's grid: slots of 18 pixels, eight in a row.
+    let cmds: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+    for i in 0u64..drinks.len() {
+        let x: i32 = (i % 8u64).to_u32().to_i32() * 18i32
+        let y: i32 = (i / 8u64).to_u32().to_i32() * 18i32
+        let _s: bool = marrow.tooltip_cmd_blit_sprite(mut cmds, "minecraft:container/slot", x, y, 18u16, 18u16, 0xFFFF_FFFFu32)
+        let _i: bool = marrow.tooltip_cmd_item(mut cmds, x + 1i32, y + 1i32, drinks[i].item_hash, drinks[i].meta_id, 1u32)
+    }
+    let rows: u32 = (drinks.len().to_u32() + 7u32) / 8u32
+    let width: u32 = std.num.min(drinks.len().to_u32(), 8u32) * 18u32
+    let _c: u32 = marrow.Ui.tooltip_add_component(width.to_u16(), (rows * 18u32 + 4u32).to_u16(), cmds.buf.view_of())
+}

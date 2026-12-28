@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "key": {
+    "#": "minecraft:phantom_membrane",
+    "$": "minecraft:honeycomb",
+    "%": "#c:ingots/iron"
+  },
+  "pattern": [
+    " % ",
+    "#$#",
+    " # "
+  ],
+  "result": {
+    "id": "drinkingflask:phantom_drinking_flask"
+  }
+}

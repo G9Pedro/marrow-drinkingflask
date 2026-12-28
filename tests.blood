@@ -1,0 +1,395 @@
+namespace drinkingflask
+
+// In-memory tests. A use in the air has face 255; the drinks are stacks with real components.
+
+priv const PID: u32 = 7u32
+priv const MAIN: u16 = 0u16
+priv const OFF: u16 = 40u16
+priv const FACE_AIR: u8 = 255u8
+priv const POTION: str = "minecraft:potion"
+priv const HONEY: str = "minecraft:honey_bottle"
+priv const STEW: str = "minecraft:mushroom_stew"
+priv const BOTTLE: str = "minecraft:glass_bottle"
+
+priv fn new_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = std.sync.Shared.new_mutex<marrow.SimState>(marrow.SimState.new())
+    let _eid = marrow.sim_add_player(sim, PID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    mode(sim, marrow.GAME_MODE_SURVIVAL, false)
+    sim
+}
+
+priv fn mode(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, game_mode: u8, dead: bool) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.game_mode = game_mode
+    v.health = 20.0f32
+    v.food = 10u32
+    v.saturation = 0.0f32
+    if dead {
+        v.flags = marrow.PLAYER_FLAG_DEAD
+    }
+    marrow.sim_set_player_vitals(sim, PID, .Some(v))
+}
+
+priv fn put(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, item: str, count: i64, meta: u32) {
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.set_player_slot(PID, slot, stack_of(hash(item), meta, count))
+    }
+}
+
+priv fn stack(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> marrow.StackHandle {
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldRead.player_slot_get(PID, slot)
+    }
+}
+
+/// Items of `item` in the whole inventory.
+priv fn owned(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str) -> i64 {
+    let total: i64 = 0i64
+    for i in 0u16..41u16 {
+        let s: marrow.StackHandle = stack(sim, i)
+        if !marrow.stack_handle_is_empty(s) && s.key.bits == hash(item) {
+            total += s.amount
+        }
+    }
+    total
+}
+
+/// The drinks in the flask in `slot`.
+priv fn drinks(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> Vec<marrow.ContainerSlot> {
+    let meta: u32 = meta_of(stack(sim, slot))
+    provide { marrow.SimHost(sim) } {
+        read_drinks(meta) ?? Vec.new<marrow.ContainerSlot>()
+    }
+}
+
+/// A component handle with one component.
+priv fn made(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, payload: [u8]) -> u32 {
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, key, payload)
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.component_merge(0u32, component.encode_patch(patch).view_of())
+    }
+}
+
+/// A potion with a name of its own that gives speed.
+priv fn speed_potion(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    let meta: u32 = made(sim, "minecraft:custom_name", "Zoom")
+    let key: u64 = marrow.sim_item_meta_key(hash(POTION), meta)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let list: Vec<marrow.EntityEffect> = Vec.new<marrow.EntityEffect>()
+        list.push(marrow.EntityEffect {
+            effect_hash: marrow.channel_hash("minecraft:speed"), amplifier: 1i32, duration_ticks: 600i32,
+            flags: marrow.ENTITY_EFFECT_FLAG_VISIBLE,
+        })
+        let _ = st.world_ops.industry.potion_effects.insert(key, move list)
+    })
+    meta
+}
+
+priv fn food(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, meta: u32, nutrition: i32, saturation: f32) {
+    let info: marrow.ItemFoodInfo = marrow.item_food_info_empty()
+    info.flags = marrow.FOOD_FLAG_HAS_FOOD
+    info.nutrition = nutrition
+    info.saturation = saturation
+    let none: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, hash(item), meta, info, none)
+}
+
+priv fn event(item: str, hand: u8, flags: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = PID
+    ev.item_hash = hash(item)
+    ev.hand = hand
+    ev.face = FACE_AIR
+    ev.flags = flags
+    ev
+}
+
+/// Runs one item action and returns `true` when the mod took the click.
+priv fn act(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EventContext) -> bool {
+    marrow.sim_set_event_context(sim, ev)
+    marrow.sim_set_event_cancelled(sim, false)
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+    }
+    marrow.sim_event_cancelled(sim)
+}
+
+priv fn click(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    act(sim, event(FLASK, 0u8, 0u32))
+}
+
+priv fn done(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _c: bool = act(sim, event(FLASK, 0u8, marrow.EV_FLAG_ITEM_FINISH_USE))
+}
+
+/// The hand the mod started to drink with, `99` for none.
+priv fn started(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u8 {
+    std.sync.Shared.with_mutex<marrow.SimState, u8>(sim, |mut st: marrow.SimState| -> u8 {
+        let hand: u8 = st.entity_combat.last_use_hand
+        st.entity_combat.last_use_hand = 99u8
+        hand
+    })
+}
+
+/// Ticks left of effect `id` on the player, `0` when they do not have it.
+priv fn effect_ticks(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> i32 {
+    provide { marrow.SimHost(sim) } {
+        let found: [marrow.ActiveEffect; 32] = [marrow.active_effect_empty(); 32]
+        let n: u32 = marrow.WorldRead.player_effects(PID, mut found)
+        let ticks: i32 = 0i32
+        for i in 0u64..std.num.min(n.to_u64(), 32u64) {
+            if found[i].effect_hash == hash(id) {
+                ticks = found[i].duration_ticks
+            }
+        }
+        ticks
+    }
+}
+
+/// Pours whatever is in the off hand into the flask in the main hand.
+priv fn pour_off(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, meta: u32) -> bool {
+    put(sim, OFF, item, 1i64, meta)
+    click(sim)
+}
+
+test "pouring from the other hand keeps the drink's data and hands back the bottle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    let potion: u32 = speed_potion(sim)
+    assert potion != 0u32 && potion != marrow.META_ID_INVALID
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, POTION, potion)
+    assert owned(sim, POTION) == 0i64
+    assert stack(sim, OFF).key.bits == hash(BOTTLE)
+    assert owned(sim, BOTTLE) == 1i64 && owned(sim, FLASK) == 1i64
+    let held: Vec<marrow.ContainerSlot> = drinks(sim, MAIN)
+    assert held.len() == 1u64 && held[0u64].item_hash == hash(POTION)
+    let stored: u32 = held[0u64].meta_id
+    provide { marrow.SimHost(sim) } {
+        assert fingerprint(stored) == fingerprint(potion) && fingerprint(potion) != 0u64
+    }
+}
+
+test "a flask holds sixteen places, potions take two and nothing else goes in" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    for _i in 0u32..7u32 {
+        assert pour_off(sim, POTION, 0u32)
+    }
+    assert pour_off(sim, STEW, 0u32)
+    // 15 places: a potion needs two.
+    let _p: bool = pour_off(sim, POTION, 0u32)
+    assert stack(sim, OFF).key.bits == hash(POTION)
+    assert pour_off(sim, HONEY, 0u32)
+    let _h: bool = pour_off(sim, HONEY, 0u32)
+    assert stack(sim, OFF).key.bits == hash(HONEY)
+    assert drinks(sim, MAIN).len() == 9u64
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    for other in ["minecraft:water_bucket", "farmersdelight:hot_cocoa", FLASK] {
+        let _o: bool = pour_off(sim, other, 0u32)
+        assert stack(sim, OFF).key.bits == hash(other)
+    }
+    assert drinks(sim, MAIN).len() == 0u64
+}
+
+test "a flask that cannot be read and a stack of flasks take nothing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    put(sim, MAIN, FLASK, 2i64, 0u32)
+    let _a: bool = pour_off(sim, HONEY, 0u32)
+    assert stack(sim, OFF).key.bits == hash(HONEY) && stack(sim, MAIN).amount == 2i64
+    provide { marrow.SimHost(sim) } {
+        assert pour(9999u32, stack_of(hash(HONEY), 0u32, 1i64)).is_none()
+        assert pour(marrow.META_ID_INVALID, stack_of(hash(HONEY), 0u32, 1i64)).is_none()
+    }
+}
+
+test "a creative player keeps the drink" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    mode(sim, marrow.GAME_MODE_CREATIVE, false)
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, HONEY, 0u32)
+    assert owned(sim, HONEY) == 1i64 && owned(sim, BOTTLE) == 0i64
+    assert drinks(sim, MAIN).len() == 1u64
+}
+
+test "drinking starts only with something in the flask" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    let _s: u8 = started(sim)
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert !click(sim)
+    assert started(sim) == 99u8
+    assert pour_off(sim, HONEY, 0u32)
+    assert !click(sim)
+    assert started(sim) == 0u8
+    // A click on a block is left to the block; it arrives again as a use in the air.
+    let ev: marrow.EventContext = event(FLASK, 0u8, 0u32)
+    ev.face = 1u8
+    assert !act(sim, ev)
+    assert started(sim) == 99u8
+}
+
+test "one finished drink leaves the flask and gives the potion's effects" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    let potion: u32 = speed_potion(sim)
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, POTION, potion)
+    done(sim)
+    assert effect_ticks(sim, "minecraft:speed") == 600i32
+    assert drinks(sim, MAIN).len() == 0u64
+    assert owned(sim, FLASK) == 1i64 && owned(sim, BOTTLE) == 1i64 && owned(sim, POTION) == 0i64
+}
+
+test "a dead player and a spectator drink nothing and pour nothing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    let potion: u32 = speed_potion(sim)
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, POTION, potion)
+    put(sim, OFF, HONEY, 1i64, 0u32)
+    mode(sim, marrow.GAME_MODE_SURVIVAL, true)
+    done(sim)
+    let _d: bool = click(sim)
+    mode(sim, marrow.GAME_MODE_SPECTATOR, false)
+    done(sim)
+    let _s: bool = click(sim)
+    assert drinks(sim, MAIN).len() == 1u64
+    assert owned(sim, HONEY) == 1i64
+    assert effect_ticks(sim, "minecraft:speed") == 0i32
+}
+
+/// Pours one `item` with `meta` and drinks it.
+priv fn taste(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, meta: u32) {
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, item, meta)
+    done(sim)
+    assert drinks(sim, MAIN).len() == 0u64
+}
+
+priv fn hurt(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) {
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.player_effect(PID.to_u64(), hash(id), 900i32, 0u8, false, true)
+    }
+}
+
+test "milk clears every effect and honey only poison" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    hurt(sim, "minecraft:poison")
+    hurt(sim, "minecraft:weakness")
+    taste(sim, HONEY, 0u32)
+    assert effect_ticks(sim, "minecraft:poison") == 0i32
+    assert effect_ticks(sim, "minecraft:weakness") == 900i32
+    hurt(sim, "minecraft:poison")
+    taste(sim, "minecraft:milk_bucket", 0u32)
+    assert effect_ticks(sim, "minecraft:poison") == 0i32
+    assert effect_ticks(sim, "minecraft:weakness") == 0i32
+}
+
+test "a stew feeds, a suspicious stew and an ominous bottle give their effect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    food(sim, STEW, 0u32, 6i32, 7.2f32)
+    taste(sim, STEW, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let .Some(v) = marrow.WorldRead.player_vitals(PID) else {
+            assert false
+            return
+        }
+        assert v.food == 16u32 && v.saturation > 7.0f32
+    }
+    // A list of one compound: id = minecraft:blindness, duration = 220.
+    let effects: Vec<u8> = Vec.new<u8>()
+    for b in [9u8, 10u8, 0u8, 0u8, 0u8, 1u8, 8u8, 0u8, 2u8, 105u8, 100u8, 0u8, 19u8] {
+        effects.push(b)
+    }
+    let id: [u8] = "minecraft:blindness"
+    for i in 0u64..id.len() {
+        effects.push(id[i])
+    }
+    for b in [3u8, 0u8, 8u8, 100u8, 117u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 0u8, 0u8, 0u8, 220u8, 0u8] {
+        effects.push(b)
+    }
+    let stew: u32 = made(sim, "minecraft:suspicious_stew_effects", effects.view_of())
+    assert stew != 0u32 && stew != marrow.META_ID_INVALID
+    taste(sim, "minecraft:suspicious_stew", stew)
+    assert effect_ticks(sim, "minecraft:blindness") == 220i32
+    assert stack(sim, OFF).key.bits == hash("minecraft:bowl")
+    taste(sim, "minecraft:ominous_bottle", 0u32)
+    assert effect_ticks(sim, "minecraft:bad_omen") == 120000i32
+}
+
+test "a potion whose effect never ends gives it for good" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    let potion: u32 = speed_potion(sim)
+    let key: u64 = marrow.sim_item_meta_key(hash(POTION), potion)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let list: Vec<marrow.EntityEffect> = Vec.new<marrow.EntityEffect>()
+        list.push(marrow.EntityEffect {
+            effect_hash: marrow.channel_hash("minecraft:speed"), amplifier: 0i32, duration_ticks: -1i32,
+            flags: marrow.ENTITY_EFFECT_FLAG_VISIBLE,
+        })
+        let _ = st.world_ops.industry.potion_effects.insert(key, move list)
+    })
+    put(sim, MAIN, FLASK, 1i64, 0u32)
+    assert pour_off(sim, POTION, potion)
+    done(sim)
+    assert effect_ticks(sim, "minecraft:speed") == 2147483647i32
+}
+
+/// One click of `drink` and the flask onto each other; the staged `(self, other)`, if any.
+priv fn stacked(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    flask_meta: u32,
+    item: str,
+    count: u32,
+    flags: u32,
+    action: u8,
+) -> Option<marrow.ItemStackClickResult> {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.tooltip.stack_click_result = .None
+        marrow.sim_set_item_stack_click(mut st, .Some(marrow.ItemStackClickContext {
+            self_item_hash: hash(FLASK), self_meta_id: flask_meta, self_count: 1u32,
+            other_item_hash: hash(item), other_meta_id: 0u32, other_count: count,
+            player_id: PID, container_id: 0i32, slot_index: 36i32,
+            kind: 0u8, action: action, flags: marrow.STACK_CLICK_FLAG_ALLOW_MOD,
+        }))
+    })
+    let _c: bool = act(sim, event(FLASK, 0u8, flags))
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.ItemStackClickResult>>(sim, |mut st: marrow.SimState| -> Option<marrow.ItemStackClickResult> {
+        st.tooltip.stack_click_result
+    })
+}
+
+test "a click in the inventory pours one drink either way round" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_world()
+    defer marrow.sim_close(move sim)
+    for flags in [marrow.EV_FLAG_ITEM_STACK_ON_ME, marrow.EV_FLAG_ITEM_STACK_ON_OTHER] {
+        let .Some(r) = stacked(sim, 0u32, HONEY, 1u32, flags, marrow.CLICK_ACTION_PRIMARY) else {
+            assert false
+            return
+        }
+        assert r.self_item_hash == hash(FLASK) && r.self_count == 1u32
+        assert r.other_item_hash == hash(BOTTLE) && r.other_count == 1u32
+        let next: u32 = r.self_meta_id
+        provide { marrow.SimHost(sim) } {
+            assert (read_drinks(next) ?? Vec.new<marrow.ContainerSlot>()).len() == 1u64
+        }
+    }
+    assert owned(sim, BOTTLE) == 0i64
+    // A stack of three: two stay, the bottle goes to the inventory.
+    let .Some(r) = stacked(sim, 0u32, HONEY, 3u32, marrow.EV_FLAG_ITEM_STACK_ON_ME, marrow.CLICK_ACTION_PRIMARY) else {
+        assert false
+        return
+    }
+    assert r.other_item_hash == hash(HONEY) && r.other_count == 2u32
+    assert owned(sim, BOTTLE) == 1i64
+    assert stacked(sim, 0u32, HONEY, 1u32, marrow.EV_FLAG_ITEM_STACK_ON_ME, marrow.CLICK_ACTION_SECONDARY).is_none()
+    assert stacked(sim, 0u32, "minecraft:dirt", 1u32, marrow.EV_FLAG_ITEM_STACK_ON_ME, marrow.CLICK_ACTION_PRIMARY).is_none()
+}
